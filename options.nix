@@ -4,6 +4,7 @@
 let
   cfg = config.services.sacabox;
   inherit (lib) mkOption mkEnableOption types;
+  sizeType = types.strMatching "[0-9]+(B|KiB|MiB|GiB|TiB)";
 in
 {
   options.services.sacabox = {
@@ -60,7 +61,11 @@ in
     allowedShareRoots = mkOption {
       type = types.listOf types.str; default = [ ];
       example = [ "/home/you/projects" ];
-      description = "If non-empty, a machine may only share host directories at or below one of these. Build-time check.";
+      description = ''
+        If non-empty, a machine may only share host directories at or below one of these. Checked at
+        build time and again at provisioning (symlinks only then). Each entry must be canonical:
+        absolute, not `/`, no trailing `/`, `//`, `.` or `..` (write `/srv/shared`, not `/srv/shared/`).
+      '';
     };
 
     home = {
@@ -154,6 +159,52 @@ in
         type = types.listOf types.str; default = [ ];
         example = [ "inet tailscale" ];
         description = ''"family name" of other tables to keep, for tools that manage their own (Tailscale, Docker, ...).'';
+      };
+    };
+
+    files = {
+      enable = mkOption {
+        type = types.bool; default = false;
+        description = ''
+          Host file store: a Garage object store with one compartment per machine that sets
+          `files.enable`, managed by the sandboxed `sacabox-files` daemon and the `sacabox files` /
+          `sacabox cp` commands. Guests never reach the store. Your user joins the group
+          `sacabox-files-users`: log in again once after the first switch that enables it.
+        '';
+      };
+      defaultQuota = mkOption {
+        type = sizeType; default = "10GiB";
+        description = "Compartment size of machines that don't set `files.quota` (at least 1MiB).";
+      };
+      capacity = mkOption {
+        type = sizeType; default = "100GiB";
+        description = ''
+          Space dedicated to the store: Garage's layout capacity, and the limit the quotas of all
+          files-enabled machines must add up to at most (evaluation fails otherwise).
+        '';
+      };
+      dataDir = mkOption {
+        type = types.strMatching "/.*"; default = "/var/lib/sacabox-garage";
+        description = ''
+          Where Garage keeps objects and metadata (owned by sacabox-garage, mode 0700). A canonical
+          absolute path of letters, digits, `.`, `_`, `-` and `/`, strictly below a directory such as
+          /var/lib or /srv. Never a system directory, under /tmp, /run, /home, /var/tmp, /var/lib/incus
+          or sacabox's own state, and never under, equal to or above a machine's share or an
+          `allowedShareRoots` entry, so no guest can ever see it.
+        '';
+      };
+      ui.port = mkOption {
+        type = types.port; default = 9480;
+        description = "Port of the web UI, always bound to 127.0.0.1.";
+      };
+      garage.rpcPort = mkOption {
+        type = types.port; default = 3911;
+        description = "Garage RPC port on 127.0.0.1 (not Garage's usual 3901, so a Garage you already run is left alone).";
+      };
+      package = mkOption {
+        type = types.package; default = pkgs.garage_2;
+        defaultText = lib.literalExpression "pkgs.garage_2";
+        description = "Garage package (2.x).";
       };
     };
 

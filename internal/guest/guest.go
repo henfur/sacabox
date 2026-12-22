@@ -4,17 +4,20 @@ package guest
 
 import (
 	"archive/tar"
-	"bufio"
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"sacabox/internal/bin"
+	"sacabox/internal/files/keys"
 	"sacabox/internal/incus"
 	"sacabox/internal/manifest"
 )
@@ -202,14 +205,20 @@ func (g *Guest) missingPaths(paths []string) ([]string, error) {
 	invalid := map[string]bool{}
 	for i := 0; i < len(paths); i += 500 {
 		batch := paths[i:min(i+500, len(paths))]
-		var stdout bytes.Buffer
+		ctx, cancel := context.WithCancel(context.Background())
+		out := newInvalidOutput(batch, cancel)
 		cmd := append([]string{nixosBin + "nix-store", "--check-validity", "--print-invalid"}, batch...)
-		if err := g.run(incus.ExecOpts{Cmd: cmd, Stdout: &stdout}); err != nil {
+		err := g.run(incus.ExecOpts{Ctx: ctx, Cmd: cmd, Stdout: out})
+		cancel()
+		got, outErr := out.result()
+		if outErr != nil {
+			return nil, fmt.Errorf("%s: nix-store --check-validity: %w", g.Name, outErr)
+		}
+		if err != nil {
 			return nil, err
 		}
-		sc := bufio.NewScanner(&stdout)
-		for sc.Scan() {
-			invalid[strings.TrimSpace(sc.Text())] = true
+		for _, p := range got {
+			invalid[p] = true
 		}
 	}
 	var out []string
@@ -219,6 +228,96 @@ func (g *Guest) missingPaths(paths []string) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+// maxStorePathLine bounds one line of `--print-invalid` output: a store path is at most
+// /nix/store/ + 32 + 1 + 211 bytes, so this leaves room to spare.
+const maxStorePathLine = 1024
+
+// invalidOutput reads `--print-invalid`, untrusted guest output: at most one line per requested
+// path (plus one), each at most maxStorePathLine bytes; more stops the command and fails.
+// Only lines naming a requested path count.
+type invalidOutput struct {
+	mu    sync.Mutex
+	want  map[string]bool
+	max   int
+	stop  func()
+	lines int
+	buf   []byte
+	got   map[string]bool
+	err   error
+}
+
+func newInvalidOutput(batch []string, stop func()) *invalidOutput {
+	o := &invalidOutput{want: map[string]bool{}, max: len(batch) + 1, stop: stop, got: map[string]bool{}}
+	for _, p := range batch {
+		o.want[p] = true
+	}
+	return o
+}
+
+func (o *invalidOutput) Write(p []byte) (int, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.err != nil {
+		return 0, o.err
+	}
+	o.buf = append(o.buf, p...)
+	for {
+		i := bytes.IndexByte(o.buf, '\n')
+		if i < 0 {
+			break
+		}
+		if i > maxStorePathLine {
+			return 0, o.overflow()
+		}
+		if o.lines++; o.lines > o.max {
+			return 0, o.overflow()
+		}
+		o.line(o.buf[:i])
+		o.buf = o.buf[i+1:]
+	}
+	if len(o.buf) > maxStorePathLine {
+		return 0, o.overflow()
+	}
+	o.buf = append([]byte(nil), o.buf...)
+	return len(p), nil
+}
+
+func (o *invalidOutput) line(b []byte) {
+	if line := strings.TrimSpace(string(b)); o.want[line] {
+		o.got[line] = true
+	}
+}
+
+// result takes a last line without a newline into account, and returns the requested paths
+// the guest reported invalid.
+func (o *invalidOutput) result() ([]string, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.err == nil && len(o.buf) > 0 {
+		if o.lines++; o.lines > o.max {
+			_ = o.overflow()
+		} else {
+			o.line(o.buf)
+		}
+		o.buf = nil
+	}
+	if o.err != nil {
+		return nil, o.err
+	}
+	var got []string
+	for p := range o.got {
+		got = append(got, p)
+	}
+	return got, nil
+}
+
+func (o *invalidOutput) overflow() error {
+	o.err = fmt.Errorf("the guest printed more than %d lines or a line over %d bytes", o.max, maxStorePathLine)
+	o.buf = nil
+	o.stop()
+	return o.err
 }
 
 func (g *Guest) importPaths(paths []string) error {
@@ -240,6 +339,67 @@ func (g *Guest) importPaths(paths []string) error {
 	}
 	if err := export.Wait(); err != nil {
 		return fmt.Errorf("nix-store --export: %w", err)
+	}
+	return nil
+}
+
+// PrepareDeadline bounds each command of the file store's prepare step.
+var PrepareDeadline = 60 * time.Second
+
+// PrepareCommands creates the file store's directories in the guest (FR-5): ~/sacabox, its
+// inbox and the internal .staging, plus the outbox unless the machine is readonly. The first
+// command checks that the guest user owns the home the host side assumes. All run as uid 1000,
+// so a symlink the guest planted can only lead where the guest user may already write.
+func PrepareCommands(home string, readwrite bool) []incus.ExecOpts {
+	base := path.Join(home, "sacabox")
+	dirs := []string{base + "/inbox", base + "/.staging"}
+	if readwrite {
+		dirs = append(dirs, base+"/outbox")
+	}
+	as := func(cmd ...string) incus.ExecOpts {
+		return incus.ExecOpts{Cmd: cmd, User: uid, Group: uid, Cwd: "/"}
+	}
+	return []incus.ExecOpts{
+		as("test", "-d", home, "-a", "-O", home),
+		as(append([]string{"mkdir", "-p", "--"}, dirs...)...),
+		// mode set explicitly on each, whatever the guest's umask and whatever existed before
+		as(append([]string{"chmod", "0700", "--", base}, dirs...)...),
+	}
+}
+
+// maxStderr is how much of a command's stderr is kept (SR-15).
+const maxStderr = 4 << 10
+
+// stderrHead keeps the first maxStderr bytes a command writes.
+type stderrHead struct{ buf []byte }
+
+func (h *stderrHead) Write(p []byte) (int, error) {
+	if room := maxStderr - len(h.buf); room > 0 {
+		h.buf = append(h.buf, p[:min(room, len(p))]...)
+	}
+	return len(p), nil
+}
+
+// String is the kept stderr as one line without any control character.
+func (h *stderrHead) String() string { return keys.Display(strings.TrimSpace(string(h.buf))) }
+
+// PrepareFiles runs PrepareCommands. Idempotent. Guest output is untrusted: stdout is dropped,
+// and only the first 4 KiB of stderr, sanitized, is shown, and only when a command fails.
+func (g *Guest) PrepareFiles(readwrite bool) error {
+	for i, o := range PrepareCommands(g.Home, readwrite) {
+		ctx, cancel := context.WithTimeout(context.Background(), PrepareDeadline)
+		stderr := &stderrHead{}
+		o.Ctx, o.Stdout, o.Stderr = ctx, io.Discard, stderr
+		code, err := g.S.Exec(g.Name, o)
+		cancel()
+		switch {
+		case err != nil:
+			return fmt.Errorf("%s: %s: %w", g.Name, o.Cmd[0], err)
+		case code != 0 && i == 0:
+			return fmt.Errorf("%s: guest user uid 1000 has no home %s owned by it: files need the guest home to match the host user's", g.Name, g.Home)
+		case code != 0:
+			return fmt.Errorf("%s: %s exited with status %d: %s", g.Name, strings.Join(o.Cmd, " "), code, stderr)
+		}
 	}
 	return nil
 }

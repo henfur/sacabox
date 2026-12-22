@@ -1,0 +1,4 @@
+{{define "notloggedin"}}{{template "head" .}}
+<h1>{{.Title}}</h1>
+<p>This page needs a session. Run <code>sacabox files</code> (or <code>sacabox files NAME</code>) on the host: it opens this interface in your browser, logged in.</p>
+{{template "foot" .}}{{end}}

@@ -1,0 +1,12 @@
+{{define "result"}}{{template "head" .}}
+<h1>{{.Title}}</h1>
+{{with .Error}}<div class="error" role="alert">
+<h2>{{.Heading}}</h2>
+<p>{{.Message}}</p>
+</div>{{end}}
+{{if .Done}}<h2>Done</h2>
+<ul class="done">{{range .Done}}<li>{{.}}</li>{{end}}</ul>{{end}}
+{{if .Problems}}<h2>Skipped or failed</h2>
+<ul class="problems">{{range .Problems}}<li>{{.}}</li>{{end}}</ul>{{end}}
+{{if .Back}}<p><a href="{{.Back}}">{{.BackLabel}}</a></p>{{end}}
+{{template "foot" .}}{{end}}

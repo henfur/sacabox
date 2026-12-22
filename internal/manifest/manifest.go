@@ -29,6 +29,42 @@ type Manifest struct {
 	Terminal          Terminal            `json:"terminal"`
 	Machines          map[string]*Machine `json:"machines"`
 	Templates         map[string]*Machine `json:"templates"`
+	// Files is the host-side file store; a missing block decodes as disabled.
+	Files Files `json:"files"`
+}
+
+// Files configures sacabox-files. Everything but Enable is absent when the host feature is off.
+type Files struct {
+	Enable        bool   `json:"enable"`
+	FilesUser     string `json:"filesUser"`
+	MoverUser     string `json:"moverUser"`
+	ControlSocket string `json:"controlSocket"`
+	MoverSocket   string `json:"moverSocket"`
+	// DataDir is Garage's data directory; CheckShare refuses shares that reach it.
+	DataDir string `json:"dataDir"`
+	Garage  struct {
+		S3Socket    string `json:"s3Socket"`
+		AdminSocket string `json:"adminSocket"`
+	} `json:"garage"`
+	UI struct {
+		Address string `json:"address"`
+		Port    int    `json:"port"`
+	} `json:"ui"`
+	MaxEntries    int   `json:"maxEntries"`
+	MaxObjects    int64 `json:"maxObjects"`
+	CapacityBytes int64 `json:"capacityBytes"`
+	// Compartments lists exactly the active machines (files.enable), with sizes already in bytes.
+	Compartments map[string]Compartment `json:"compartments"`
+}
+
+type Compartment struct {
+	Access     string `json:"access"`
+	QuotaBytes int64  `json:"quotaBytes"`
+}
+
+// MachineFiles is the guest-side part of a machine's files settings; nil unless enabled.
+type MachineFiles struct {
+	Access string `json:"access"`
 }
 
 type Flake struct {
@@ -68,6 +104,8 @@ type Machine struct {
 	Init     string `json:"init"`
 	Dotfiles string `json:"dotfiles"`
 	Home     string `json:"home"`
+	// Files is absent from the spec unless files are enabled, so other machines keep their hash.
+	Files *MachineFiles `json:"files"`
 
 	// Hash identifies this exact spec; stored on the instance after a successful provision.
 	Hash string `json:"-"`

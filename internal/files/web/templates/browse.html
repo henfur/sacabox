@@ -1,0 +1,86 @@
+{{define "browse"}}{{template "head" .}}
+<nav aria-label="Folder" class="crumbs">{{range $i, $c := .Crumbs}}{{if $i}} {{end}}<a href="{{$c.URL}}">{{$c.Label}}</a>{{end}}</nav>
+<h1>{{.Name}}</h1>
+<p class="status">{{.Comp.State}}{{if ne .Comp.Access "-"}}, {{.Comp.Access}}{{end}}; {{.Comp.Usage}}{{if .Comp.OverQuota}} <strong class="warn">over quota: writes fail until usage is below the quota</strong>{{end}}; running: {{.Comp.Running}}</p>
+{{if not .Active}}<p class="note">This compartment is orphaned: you can download, delete, purge, or copy and move out of it.</p>{{end}}
+
+<form method="post" action="{{.Action}}select" id="selection">
+{{/* The default button, which Enter in a text field clicks, must not be Delete (F-215): a disabled
+first submit button makes implicit submission do nothing; hidden, it is neither shown, focusable nor
+announced. Its action, and the form's, is no route: refused with 404 if a browser sent it anyway. */}}<button type="submit" formaction="{{.Action}}select" disabled hidden tabindex="-1">Do nothing</button>
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<input type="hidden" name="root" value="{{.Prefix}}">
+<table>
+<caption>Contents of {{.Name}}:{{.Prefix}}</caption>
+<thead><tr><th scope="col">Select</th><th scope="col">Name</th><th scope="col">Size</th><th scope="col">Modified (UTC)</th></tr></thead>
+<tbody>
+{{if .Prefix}}<tr><td></td><td><a href="{{.Up}}">.. (up)</a></td><td></td><td></td></tr>{{end}}
+{{range .Folders}}<tr>
+<td><input type="checkbox" name="prefix" value="{{.Value}}" aria-label="Select folder {{.Name}}"></td>
+<td><a href="{{.URL}}">{{.Name}}</a></td><td>folder</td><td></td>
+</tr>
+{{end}}{{range .Files}}<tr>
+<td><input type="checkbox" name="key" value="{{.Value}}" aria-label="Select {{.Name}}"></td>
+<td><a href="{{.URL}}" download>{{.Name}}</a></td><td>{{.Size}}</td><td>{{.Modified}}</td>
+</tr>
+{{end}}{{if not (or .Folders .Files)}}<tr><td></td><td colspan="3">This folder is empty.</td></tr>{{end}}
+</tbody>
+</table>
+{{if .Next}}<p><a href="{{.Next}}" rel="next">Next page</a></p>{{end}}
+
+<fieldset>
+<legend>Selected files and folders</legend>
+<p><input type="checkbox" name="confirm" value="yes" id="confirm-folders"> <label for="confirm-folders">Also delete the selected folders and everything in them</label></p>
+<p><button type="submit" formaction="{{.Action}}delete" class="danger">Delete</button>
+{{if .Active}}<button type="submit" formaction="{{.Action}}push">Push to {{.Name}}'s inbox</button>{{end}}</p>
+{{if .Dests}}
+<p><label for="dest">Destination machine</label>
+<select name="dest" id="dest">{{range .Dests}}<option value="{{.Name}}"{{if .Selected}} selected{{end}}>{{.Name}}</option>{{end}}</select></p>
+<p><label for="destPrefix">Destination folder (empty or ending in /)</label>
+<input type="text" name="destPrefix" id="destPrefix" value=""></p>
+<p><input type="checkbox" name="replace" value="yes" id="copy-replace"> <label for="copy-replace">Replace existing</label></p>
+<p><input type="checkbox" name="move" value="yes" id="move"> <label for="move">Move (delete each source after its copy succeeded; copy only)</label></p>
+<p><button type="submit" formaction="{{.Action}}copy">Copy</button>
+<button type="submit" formaction="{{.Action}}send">Send (copy, then push to the destination's inbox)</button></p>
+{{end}}
+</fieldset>
+</form>
+
+{{if .Active}}
+<form method="post" action="{{.Action}}upload" enctype="multipart/form-data">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<fieldset>
+<legend>Upload</legend>
+<p><label for="upload-prefix">Folder (empty or ending in /)</label>
+<input type="text" name="destPrefix" id="upload-prefix" value="{{.Prefix}}"></p>
+<p><input type="checkbox" name="replace" value="yes" id="upload-replace"> <label for="upload-replace">Replace existing</label></p>
+<p><label for="upload-files">Files</label>
+<input type="file" name="file" id="upload-files" multiple></p>
+<p><button type="submit">Upload</button></p>
+</fieldset>
+</form>
+{{end}}
+
+{{if .ReadWrite}}
+<form method="post" action="{{.Action}}collect">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<input type="hidden" name="root" value="{{.Prefix}}">
+<fieldset>
+<legend>Collect the outbox</legend>
+<p>Stores every file of <code>~/sacabox/outbox</code> under <code>collected/&lt;time&gt;/</code>.</p>
+<p><button type="submit">Collect</button>
+<button type="submit" name="keep" value="yes">Collect and keep</button></p>
+</fieldset>
+</form>
+{{end}}
+
+<form method="post" action="{{.Action}}purge">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<fieldset>
+<legend>Purge</legend>
+<p><label for="purge-confirm">Type {{.Name}} to delete every object of this compartment</label>
+<input type="text" name="confirm" id="purge-confirm" value="" autocomplete="off"></p>
+<p><button type="submit" class="danger">Purge</button></p>
+</fieldset>
+</form>
+{{template "foot" .}}{{end}}

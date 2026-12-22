@@ -10,7 +10,7 @@ pkgs.buildGoModule {
     root = ./.;
     fileset = lib.fileset.unions [ ./go.mod ./go.sum ./cmd ./internal ];
   };
-  vendorHash = "sha256-PplPsiheigJpmZ/+YVUyRQVHzjCSkNNd52MbWcDwfM0=";
+  vendorHash = "sha256-L85edHjD3MrH5dEl+ax+RUtG+VVCVmUoV5yP+ThOUt4=";
 
   subPackages = [ "cmd/sacabox" ];
   env.CGO_ENABLED = 0;
@@ -20,6 +20,7 @@ pkgs.buildGoModule {
     "-X sacabox/internal/bin.Incus=${incus}/bin/incus"
     "-X sacabox/internal/bin.Nix=${pkgs.nix}/bin/nix"
     "-X sacabox/internal/bin.NixStore=${pkgs.nix}/bin/nix-store"
+    "-X sacabox/internal/bin.XdgOpen=${pkgs.xdg-utils}/bin/xdg-open"
   ];
 
   meta = {

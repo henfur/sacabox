@@ -6,6 +6,8 @@ var (
 	Incus    = "incus"
 	Nix      = "nix"
 	NixStore = "nix-store"
+	// XdgOpen opens the UI's login page in the host user's browser.
+	XdgOpen = "xdg-open"
 )
 
 // GuestPath is the PATH given to commands run in guests: `incus exec` starts

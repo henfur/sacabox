@@ -209,7 +209,7 @@ func Plan(name string, m *manifest.Machine, cur api.InstancePut, agent SSHAgent)
 		dev := sharePrefix + s.Name
 		wanted[dev] = true
 		want.Devices[dev] = map[string]string{
-			"type": "disk", "source": s.Host, "path": s.Guest, "readonly": strconv.FormatBool(s.ReadOnly),
+			"type": "disk", "source": ShareSource(s.Host), "path": s.Guest, "readonly": strconv.FormatBool(s.ReadOnly),
 		}
 		if equalShare(cur.Devices[dev], want.Devices[dev]) {
 			want.Devices[dev] = cur.Devices[dev]

@@ -24,3 +24,24 @@ func TestAcquireRejectsBadName(t *testing.T) {
 	}
 	release()
 }
+
+func TestTryAcquire(t *testing.T) {
+	t.Setenv("SACABOX_LOCK_DIR", t.TempDir())
+	if _, err := TryAcquire("../escape"); err == nil {
+		t.Error("lock path outside the lock dir accepted")
+	}
+	release, err := Acquire("dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// flock is per open file description, so a second open in the same process conflicts too
+	if _, err := TryAcquire("dev"); err != ErrBusy {
+		t.Errorf("held lock: got %v, want ErrBusy", err)
+	}
+	release()
+	release, err = TryAcquire("dev")
+	if err != nil {
+		t.Fatalf("free lock: %v", err)
+	}
+	release()
+}

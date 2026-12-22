@@ -4,11 +4,14 @@ package incus
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"syscall"
 
+	"github.com/gorilla/websocket"
 	incus "github.com/lxc/incus/v7/client"
 	"github.com/lxc/incus/v7/shared/api"
 	"github.com/lxc/incus/v7/shared/cliconfig"
@@ -35,6 +38,9 @@ type Server interface {
 }
 
 type ExecOpts struct {
+	// Ctx, when set, bounds the command: once it is done the command is killed (SIGKILL over
+	// the exec control channel) and Exec returns the context's error.
+	Ctx    context.Context
 	Cmd    []string
 	Env    map[string]string
 	User   uint32
@@ -142,17 +148,38 @@ func (c *client) Exec(name string, o ExecOpts) (int, error) {
 	if stderr == nil {
 		stderr = io.Discard
 	}
+	ctx := o.Ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	done := make(chan bool)
+	args := &incus.InstanceExecArgs{Stdin: stdin, Stdout: stdout, Stderr: stderr, DataDone: done}
+	if o.Ctx != nil {
+		args.Control = func(conn *websocket.Conn) {
+			select {
+			case <-ctx.Done():
+				_ = conn.WriteJSON(api.InstanceExecControl{Command: "signal", Signal: int(syscall.SIGKILL)})
+			case <-done:
+			}
+		}
+	}
 	op, err := c.d.ExecInstance(name, api.InstanceExecPost{
 		Command: o.Cmd, WaitForWS: true, Environment: env, User: o.User, Group: o.Group, Cwd: o.Cwd,
-	}, &incus.InstanceExecArgs{Stdin: stdin, Stdout: stdout, Stderr: stderr, DataDone: done})
+	}, args)
 	if err != nil {
 		return -1, err
 	}
-	if err := op.Wait(); err != nil {
+	if err := op.WaitContext(ctx); err != nil {
+		if ctx.Err() != nil {
+			return -1, ctx.Err()
+		}
 		return -1, err
 	}
-	<-done
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return -1, ctx.Err()
+	}
 	code, ok := op.Get().Metadata["return"].(float64)
 	if !ok {
 		return -1, errors.New("exec: no exit status returned")

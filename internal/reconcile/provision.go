@@ -6,7 +6,9 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 
 	"github.com/lxc/incus/v7/shared/api"
 
@@ -138,6 +140,12 @@ func (p *Provisioner) Provision(name string, m *manifest.Machine, opts Options) 
 	}
 	if err := g.ApplyHome(m.Home); err != nil {
 		return err
+	}
+	// the file store's inbox and outbox; nothing in the guest talks to the store
+	if m.Files != nil {
+		if err := g.PrepareFiles(m.Files.Access == "readwrite"); err != nil {
+			return err
+		}
 	}
 
 	if fresh && m.Snapshot && !opts.NoSnapshot {
@@ -287,7 +295,7 @@ func clonePut(put api.InstancePut) api.InstancePut {
 
 func (p *Provisioner) applyConfig(name string, m *manifest.Machine) error {
 	for _, sh := range m.Shares {
-		if err := CheckShare(sh.Host, p.Manifest.AllowedShareRoots); err != nil {
+		if err := CheckShare(sh.Host, p.Manifest.AllowedShareRoots, ProtectedDirs(p.Manifest)); err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}
 	}
@@ -317,12 +325,18 @@ func (p *Provisioner) applyConfig(name string, m *manifest.Machine) error {
 	return nil
 }
 
+// ShareSource is the path of a share's host directory as CheckShare validates it and as it is
+// handed to Incus: one cleaned form, so `/root/link/..` can't be checked as `/root` and then
+// resolved by the kernel through `link`.
+func ShareSource(host string) string { return filepath.Clean(host) }
+
 // CheckShare refuses a share source that isn't a plain directory at the declared
 // path: a guest with a writable share could swap a directory for a symlink to
 // anywhere on the host. Symlinks above the allowed root (e.g. /home -> /var/home)
-// are fine; anything below it must be real. Also re-checks allowedShareRoots.
-func CheckShare(host string, roots []string) error {
-	host = filepath.Clean(host)
+// are fine; anything below it must be real. Also re-checks allowedShareRoots, and refuses
+// a source that is, lies under or contains one of the protected directories.
+func CheckShare(host string, roots, protected []string) error {
+	host = ShareSource(host)
 	expected := host
 	if len(roots) > 0 {
 		var root string
@@ -351,6 +365,75 @@ func CheckShare(host string, roots []string) error {
 	}
 	if fi, err := os.Stat(resolved); err != nil || !fi.IsDir() {
 		return fmt.Errorf("share source %s is not a directory", host)
+	}
+	return checkProtected(host, resolved, protected)
+}
+
+// ProtectedDirs are the file store's directories that no share may be, lie under or contain:
+// dataDir only while files are enabled, the service's state and secrets always (they outlive a
+// disabled store).
+func ProtectedDirs(m *manifest.Manifest) []string {
+	dirs := []string{"/var/lib/sacabox-files", "/var/lib/sacabox-files-secrets"}
+	if m.Files.Enable && m.Files.DataDir != "" {
+		dirs = append(dirs, m.Files.DataDir)
+	}
+	return dirs
+}
+
+type dirID struct{ dev, ino uint64 }
+
+func identity(path string) (dirID, error) {
+	var st syscall.Stat_t
+	if err := syscall.Stat(path, &st); err != nil {
+		return dirID{}, err
+	}
+	return dirID{uint64(st.Dev), st.Ino}, nil
+}
+
+// ancestors returns the identities of path and of each of its parents up to /. path must be
+// resolved (no symlinks), so that walking it lexically walks the real tree.
+func ancestors(path string) ([]dirID, error) {
+	var ids []dirID
+	for {
+		id, err := identity(path)
+		if err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+		parent := filepath.Dir(path)
+		if parent == path {
+			return ids, nil
+		}
+		path = parent
+	}
+}
+
+// checkProtected compares by device and inode rather than by path, since an allowedShareRoots
+// entry may be a symlink or a bind mount that reaches a protected directory under another name.
+func checkProtected(host, resolved string, protected []string) error {
+	shareUp, err := ancestors(resolved)
+	if err != nil {
+		return fmt.Errorf("share source %s: %w", host, err)
+	}
+	for _, dir := range protected {
+		realDir, err := filepath.EvalSymlinks(dir)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			// fail closed: an unreadable path could still be reached through a bind mount
+			return fmt.Errorf("share source %s: can't check against %s: %w", host, dir, err)
+		}
+		dirUp, err := ancestors(realDir)
+		if err != nil {
+			return fmt.Errorf("share source %s: can't check against %s: %w", host, dir, err)
+		}
+		if slices.Contains(shareUp, dirUp[0]) {
+			return fmt.Errorf("share source %s is %s or lies under it; a guest must never see the file store", host, dir)
+		}
+		if slices.Contains(dirUp, shareUp[0]) {
+			return fmt.Errorf("share source %s contains %s; a guest must never see the file store", host, dir)
+		}
 	}
 	return nil
 }

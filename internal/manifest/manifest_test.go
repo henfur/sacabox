@@ -57,3 +57,28 @@ func TestUnknownFieldRejected(t *testing.T) {
 		t.Error("unknown ACL rule field accepted")
 	}
 }
+
+func TestFilesBlock(t *testing.T) {
+	a, _ := Parse([]byte(doc))
+	if a.Files.Enable || a.Machines["dev"].Files != nil {
+		t.Errorf("missing files block must decode as disabled: %+v", a.Files)
+	}
+	with := strings.Replace(doc, `"templates":{}`, `"templates":{},"files":{"enable":true,"filesUser":"sacabox-files",
+	  "moverUser":"sacabox-files-mover","controlSocket":"/run/sacabox-files/control.sock",
+	  "moverSocket":"/run/sacabox-files-mover/mover.sock","dataDir":"/var/lib/sacabox-garage",
+	  "garage":{"s3Socket":"/run/sacabox-garage/s3.sock","adminSocket":"/run/sacabox-garage/admin.sock"},
+	  "ui":{"address":"127.0.0.1","port":9480},"maxEntries":10000,"maxObjects":100000,"capacityBytes":107374182400,
+	  "compartments":{"dev":{"access":"readwrite","quotaBytes":10737418240}}}`, 1)
+	b, err := Parse([]byte(with))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !b.Files.Enable || b.Files.Compartments["dev"].QuotaBytes != 10<<30 || b.Files.Garage.S3Socket == "" ||
+		b.Files.DataDir != "/var/lib/sacabox-garage" {
+		t.Errorf("files block: %+v", b.Files)
+	}
+	// the files block is outside the machine spec: the machine's hash does not change
+	if a.Machines["dev"].Hash != b.Machines["dev"].Hash {
+		t.Error("host files block changed a machine's spec hash")
+	}
+}

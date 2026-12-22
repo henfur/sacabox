@@ -349,6 +349,26 @@ in
       description = "Extra cloud-config merged over the generated one (generic guests).";
     };
 
+    files = {
+      enable = mkOption {
+        type = types.bool; default = d [ "files" "enable" ] false;
+        description = ''
+          Give the machine a compartment in the host file store (needs `services.sacabox.files.enable`).
+          The guest gets `~/sacabox/inbox` (host to guest) and, unless readonly, `~/sacabox/outbox`;
+          it never reaches the store itself.
+        '';
+      };
+      access = mkOption {
+        type = types.enum [ "readwrite" "readonly" ]; default = d [ "files" "access" ] "readwrite";
+        description = "readonly: the machine only receives files (no outbox, collect refused).";
+      };
+      quota = mkOption {
+        type = types.nullOr (types.strMatching "[0-9]+(B|KiB|MiB|GiB|TiB)"); default = d [ "files" "quota" ] null;
+        example = "2GiB";
+        description = "Maximum size of the compartment; null = `services.sacabox.files.defaultQuota`.";
+      };
+    };
+
     spec = mkOption {
       type = types.attrs; readOnly = true; internal = true;
       description = "Resolved machine description consumed by `sacabox`.";
@@ -384,5 +404,7 @@ in
         init = initFile;
         inherit (config) dotfiles;
         home = homeActivation;
-      };
+      }
+      # absent unless enabled, so the spec hash of every other machine stays the same
+      // optionalAttrs config.files.enable { files = { inherit (config.files) access; }; };
 }

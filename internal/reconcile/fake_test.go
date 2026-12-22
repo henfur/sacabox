@@ -18,6 +18,8 @@ type fake struct {
 	snapshots []string
 	saved     map[string]api.InstancePut
 	execs     []string
+	// execUsers records the uid each command ran as, by command line.
+	execUsers map[string]uint32
 	// failExec makes commands starting with this string exit 1.
 	failExec string
 	// aclDuringExec records whether eth0 had the ACL attached when each command ran.
@@ -28,7 +30,7 @@ var _ incus.Server = (*fake)(nil)
 
 func newFake() *fake {
 	return &fake{instances: map[string]*api.Instance{}, acls: map[string]*api.NetworkACL{}, aclDuringExec: map[string]string{},
-		saved: map[string]api.InstancePut{}}
+		saved: map[string]api.InstancePut{}, execUsers: map[string]uint32{}}
 }
 
 func notFound() error { return api.StatusErrorf(http.StatusNotFound, "not found") }
@@ -118,6 +120,7 @@ func (f *fake) GetProfile(name string) (*api.Profile, error) {
 func (f *fake) Exec(name string, o incus.ExecOpts) (int, error) {
 	cmd := strings.Join(o.Cmd, " ")
 	f.execs = append(f.execs, cmd)
+	f.execUsers[cmd] = o.User
 	f.aclDuringExec[o.Cmd[0]] = f.instances[name].Devices["eth0"]["security.acls"]
 	if f.failExec != "" && strings.HasPrefix(cmd, f.failExec) {
 		return 1, nil

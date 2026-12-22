@@ -3,6 +3,7 @@
 package lock
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -24,8 +25,10 @@ func Dir() string {
 	return "/run/sacabox"
 }
 
-// Acquire blocks until it holds the lock for name and returns its release function.
-func Acquire(name string) (func(), error) {
+// ErrBusy: TryAcquire found the lock held by someone else.
+var ErrBusy = errors.New("another sacabox is working on this machine")
+
+func open(name string) (*os.File, error) {
 	if !ValidName(name) {
 		return nil, fmt.Errorf("invalid machine name %q", name)
 	}
@@ -37,6 +40,32 @@ func Acquire(name string) (func(), error) {
 	f, err := os.OpenFile(filepath.Join(dir, name+".lock"), os.O_CREATE|os.O_RDONLY|syscall.O_NOFOLLOW, 0o660)
 	if err != nil {
 		return nil, fmt.Errorf("lock %s: %w", name, err)
+	}
+	return f, nil
+}
+
+// TryAcquire takes the lock for name only if it is free (ErrBusy otherwise), for the file
+// store's mover, which answers busy instead of waiting.
+func TryAcquire(name string) (func(), error) {
+	f, err := open(name)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, ErrBusy
+		}
+		return nil, fmt.Errorf("lock %s: %w", name, err)
+	}
+	return func() { f.Close() }, nil
+}
+
+// Acquire blocks until it holds the lock for name and returns its release function.
+func Acquire(name string) (func(), error) {
+	f, err := open(name)
+	if err != nil {
+		return nil, err
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		fmt.Fprintf(os.Stderr, "sacabox: waiting for another sacabox working on %s\n", name)

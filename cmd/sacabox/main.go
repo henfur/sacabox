@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"syscall"
 
 	"sacabox/internal/bin"
+	"sacabox/internal/files/control"
 	"sacabox/internal/incus"
 	"sacabox/internal/lock"
 	"sacabox/internal/manifest"
@@ -29,12 +31,14 @@ sacabox provision NAME     apply the config files to the machine, creating it if
 sacabox reconcile NAME|--all  like provision --no-rebuild, but skips machines already up to date
 sacabox plan NAME|--all    show what provision/reconcile would change, without changing anything
 sacabox root NAME          root shell
-sacabox ls                 machines (running and declared) with their IPs
+sacabox ls                 machines (running and declared) with their IPs, and file store usage
 sacabox reset NAME         roll back to the pristine ` + "`clean`" + ` snapshot taken after first provisioning
 sacabox stop NAME
 sacabox rm NAME            delete the machine and its network ACL
 sacabox tmp [TEMPLATE|MACHINE] [--ct]   throwaway machine from a template, deleted on exit
-`
+
+Host file store (services.sacabox.files):
+` + filesUsage
 
 // The setuid wrapper, never whatever `sudo` comes first in $PATH.
 const sudo = "/run/wrappers/bin/sudo"
@@ -103,6 +107,15 @@ func run(args []string) error {
 			return fmt.Errorf("invalid machine name %q", args[0])
 		}
 	case "ls", "tmp":
+	// the file store needs no Incus access: it only talks to sacabox-files
+	case "files":
+		return filesCmd(args)
+	case "cp":
+		return cpCmd(args)
+	case "files-daemon":
+		return filesDaemon(args)
+	case "files-mover":
+		return filesMover(args)
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		return exitError(2)
@@ -136,6 +149,7 @@ func run(args []string) error {
 			return err
 		}
 		fmt.Printf("\n%s\n", a.m.DeclaredSummary())
+		filesStatus(context.Background(), os.Stdout, a.m, control.NewClient(a.m.Files.ControlSocket, a.m.User))
 		return nil
 	case "reset":
 		return a.reset(args[0])
@@ -373,8 +387,9 @@ func (a *app) tmp(args []string) error {
 	if ct {
 		spec.Type = "container"
 	}
-	// throwaway: never recorded as up to date
+	// throwaway: never recorded as up to date, and never a compartment in the file store
 	spec.Hash = ""
+	spec.Files = nil
 
 	b := make([]byte, 4)
 	if _, err := rand.Read(b); err != nil {

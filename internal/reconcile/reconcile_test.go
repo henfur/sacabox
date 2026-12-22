@@ -1,9 +1,12 @@
 package reconcile
 
 import (
+	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -236,9 +239,122 @@ func TestCheckShare(t *testing.T) {
 		{filepath.Join(linkedBase, "projects", "real"), []string{filepath.Join(linkedBase, "projects")}, true},
 		{filepath.Join(linkedBase, "projects", "evil"), []string{filepath.Join(linkedBase, "projects")}, false},
 	} {
-		if err := CheckShare(tc.host, tc.roots); (err == nil) != tc.ok {
+		if err := CheckShare(tc.host, tc.roots, nil); (err == nil) != tc.ok {
 			t.Errorf("CheckShare(%s, %v) = %v, want ok=%v", tc.host, tc.roots, err, tc.ok)
 		}
+	}
+}
+
+// The store's directories are compared by identity, so neither a symlinked share root nor a
+// second path to the same directory (as a bind mount gives) reaches them.
+func TestCheckShareProtected(t *testing.T) {
+	base := t.TempDir()
+	store := filepath.Join(base, "var", "lib", "garage")
+	must(t, os.MkdirAll(filepath.Join(store, "data"), 0o755))
+	shares := filepath.Join(base, "shares")
+	must(t, os.MkdirAll(filepath.Join(shares, "plain"), 0o755))
+	// an allowedShareRoots entry that is a symlink to /var/lib
+	linkedRoot := filepath.Join(base, "linked")
+	must(t, os.Symlink(filepath.Join(base, "var", "lib"), linkedRoot))
+	// a bind mount: the same directory reached through a second path; a hard-linked dir can't be
+	// made, so the protected list names the store by its other path, a symlink outside any root
+	alias := filepath.Join(t.TempDir(), "garage-alias")
+	must(t, os.Symlink(store, alias))
+	missing := filepath.Join(base, "nonexistent")
+
+	for _, tc := range []struct {
+		name      string
+		host      string
+		roots     []string
+		protected []string
+		ok        bool
+	}{
+		{"unrelated share", filepath.Join(shares, "plain"), []string{shares}, []string{store, missing}, true},
+		{"missing protected dir is skipped", filepath.Join(shares, "plain"), []string{shares}, []string{missing}, true},
+		{"the store itself", filepath.Join(linkedRoot, "garage"), []string{linkedRoot}, []string{store}, false},
+		{"under the store", filepath.Join(linkedRoot, "garage", "data"), []string{linkedRoot}, []string{store}, false},
+		{"contains the store", linkedRoot, []string{linkedRoot}, []string{store}, false},
+		{"store by another path", filepath.Join(linkedRoot, "garage"), []string{linkedRoot}, []string{alias}, false},
+		{"under the store by another path", filepath.Join(linkedRoot, "garage", "data"), []string{linkedRoot}, []string{alias}, false},
+		{"contains the store by another path", filepath.Join(base, "var"), []string{base}, []string{alias}, false},
+		{"no roots, store directly", store, nil, []string{alias}, false},
+	} {
+		if err := CheckShare(tc.host, tc.roots, tc.protected); (err == nil) != tc.ok {
+			t.Errorf("%s: CheckShare(%s, %v, %v) = %v, want ok=%v", tc.name, tc.host, tc.roots, tc.protected, err, tc.ok)
+		}
+	}
+}
+
+// A real bind mount, where no path resolves to the other: only the identity check sees it. It
+// needs unprivileged user and mount namespaces, so it is skipped where they are unavailable.
+func TestCheckShareBindMount(t *testing.T) {
+	if base := os.Getenv("SACABOX_TEST_BIND_BASE"); base != "" {
+		checkBindMount(t, base)
+		return
+	}
+	unshare, err := exec.LookPath("unshare")
+	if err != nil {
+		t.Skip("no unshare")
+	}
+	mount, err := exec.LookPath("mount")
+	if err != nil {
+		t.Skip("no mount")
+	}
+	base := t.TempDir()
+	must(t, os.MkdirAll(filepath.Join(base, "store", "data"), 0o755))
+	must(t, os.MkdirAll(filepath.Join(base, "shares", "bound"), 0o755))
+	// exit 97: the namespace or the mount could not be set up, which is not a test failure
+	script := `"$1" --bind "$2/store" "$2/shares/bound" || exit 97; shift 2; exec "$@"`
+	cmd := exec.Command(unshare, "-rm", "sh", "-c", script, "sh", mount, base,
+		os.Args[0], "-test.run=^TestCheckShareBindMount$", "-test.v")
+	cmd.Env = append(os.Environ(), "SACABOX_TEST_BIND_BASE="+base)
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 97 {
+		t.Skipf("no bind mount in a user namespace: %s", out)
+	}
+	if err != nil {
+		if strings.Contains(string(out), "--- FAIL") {
+			t.Fatalf("in the mount namespace:\n%s", out)
+		}
+		t.Skipf("unshare unavailable: %v: %s", err, out)
+	}
+}
+
+func checkBindMount(t *testing.T, base string) {
+	store := filepath.Join(base, "store")
+	shares := filepath.Join(base, "shares")
+	bound := filepath.Join(shares, "bound")
+	if got, _ := filepath.EvalSymlinks(bound); got != bound {
+		t.Fatalf("bind mount resolved to %s", got)
+	}
+	for _, tc := range []struct {
+		host      string
+		protected string
+	}{
+		{bound, store},                        // is
+		{filepath.Join(bound, "data"), store}, // under
+		{bound, filepath.Join(store, "data")}, // contains
+	} {
+		if err := CheckShare(tc.host, []string{shares}, []string{tc.protected}); err == nil {
+			t.Errorf("CheckShare(%s) with %s bound at %s and %s protected: accepted", tc.host, store, bound, tc.protected)
+		}
+	}
+	if err := CheckShare(shares, []string{shares}, []string{filepath.Join(base, "missing")}); err != nil {
+		t.Errorf("unrelated: %v", err)
+	}
+}
+
+func TestProtectedDirs(t *testing.T) {
+	m := &manifest.Manifest{}
+	m.Files.DataDir = "/srv/garage"
+	if got := ProtectedDirs(m); slices.Contains(got, "/srv/garage") || len(got) != 2 {
+		t.Errorf("files disabled: %v", got)
+	}
+	m.Files.Enable = true
+	if got := ProtectedDirs(m); !slices.Contains(got, "/srv/garage") || !slices.Contains(got, "/var/lib/sacabox-files") ||
+		!slices.Contains(got, "/var/lib/sacabox-files-secrets") {
+		t.Errorf("files enabled: %v", got)
 	}
 }
 
@@ -430,5 +546,118 @@ func TestRestrictedBridgeAndResolvers(t *testing.T) {
 	}
 	if req.Config["cloud-init.network-config"] != "version: 2\n" || req.Devices["eth0"]["network"] != "incusbr1" {
 		t.Errorf("config %v, eth0 %v", req.Config, req.Devices["eth0"])
+	}
+}
+
+// The device gets the same cleaned path that CheckShare validated, never the declared spelling.
+func TestShareSourceIsTheCheckedPath(t *testing.T) {
+	root := t.TempDir()
+	shared := filepath.Join(root, "shared")
+	outside := t.TempDir()
+	if err := os.Mkdir(shared, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// link/.. is shared lexically, but the kernel would resolve it through the symlink to outside's parent
+	if err := os.Symlink(filepath.Join(outside, "sub"), filepath.Join(shared, "link")); err != nil {
+		t.Fatal(err)
+	}
+	declared := shared + "/link/.."
+	if err := CheckShare(declared, []string{root}, nil); err != nil {
+		t.Fatalf("CheckShare(%s): %v", declared, err)
+	}
+	m := machine()
+	m.Shares = []manifest.Share{{Name: "s", Host: declared, Guest: "/s"}}
+	want, _, _ := Plan("dev", m, api.InstancePut{Config: map[string]string{}, Devices: map[string]map[string]string{}}, SSHAgent{})
+	if got := want.Devices["ws-share-s"]["source"]; got != shared || got != ShareSource(declared) {
+		t.Errorf("device source %q, want the checked path %q", got, shared)
+	}
+}
+
+// FR-5: a files-enabled machine gets its inbox (and outbox) as uid 1000; others get nothing.
+func TestFilesPrepare(t *testing.T) {
+	f := newFake()
+	m := machine()
+	m.Files = &manifest.MachineFiles{Access: "readwrite"}
+	if err := provisioner(f).Provision("box", m, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	var prepared []string
+	for _, c := range f.execs {
+		if strings.Contains(c, "/home/you/sacabox") || strings.HasPrefix(c, "test -d /home/you") {
+			prepared = append(prepared, c)
+			if f.execUsers[c] != 1000 {
+				t.Errorf("%q ran as uid %d", c, f.execUsers[c])
+			}
+		}
+	}
+	if len(prepared) != 3 || !strings.Contains(prepared[1], "/home/you/sacabox/outbox") {
+		t.Errorf("prepare commands %q", prepared)
+	}
+
+	f = newFake()
+	m.Files.Access = "readonly"
+	if err := provisioner(f).Provision("box", m, Options{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range f.execs {
+		if strings.Contains(c, "outbox") {
+			t.Errorf("readonly machine: %q", c)
+		}
+	}
+
+	f = newFake()
+	if err := provisioner(f).Provision("box", machine(), Options{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range f.execs {
+		if strings.Contains(c, "sacabox") {
+			t.Errorf("machine without files: %q", c)
+		}
+	}
+}
+
+// SR-21 (F-200): enabling files changes nothing of the instance itself: same config, devices,
+// ACL attachment and rules; only the guest-side prepare commands differ.
+func TestFilesChangeNoInstanceSetting(t *testing.T) {
+	for _, policy := range []string{"internet", "open", "none"} {
+		work := t.TempDir()
+		build := func(files bool) *fake {
+			f := newFake()
+			m := machine()
+			switch policy {
+			case "open":
+				m.Network = manifest.Network{Policy: "open", Bridge: "incusbr0"}
+			case "none":
+				m.Network = manifest.Network{Policy: "none"}
+			}
+			m.Shares = []manifest.Share{{Name: "work", Host: work, Guest: "/home/you/work"}}
+			m.SSHAgent = true
+			if files {
+				m.Files = &manifest.MachineFiles{Access: "readwrite"}
+			}
+			p := provisioner(f)
+			p.SSHAgent = SSHAgent{Manage: true, Socket: "/run/user/1000/ssh-agent", UID: 1000, GID: 100}
+			if err := p.Provision("box", m, Options{}); err != nil {
+				t.Fatal(err)
+			}
+			return f
+		}
+		without, with := build(false), build(true)
+		a, b := without.instances["box"], with.instances["box"]
+		if !reflect.DeepEqual(a.InstancePut, b.InstancePut) || a.Type != b.Type || a.StatusCode != b.StatusCode {
+			t.Errorf("%s: instance differs:\nwithout %+v\nwith    %+v", policy, a.InstancePut, b.InstancePut)
+		}
+		if !reflect.DeepEqual(without.acls, with.acls) || !reflect.DeepEqual(without.saved, with.saved) {
+			t.Errorf("%s: ACLs or snapshot differ", policy)
+		}
+		var extra []string
+		for _, c := range with.execs {
+			if !slices.Contains(without.execs, c) {
+				extra = append(extra, c)
+			}
+		}
+		if len(extra) != 3 || len(with.execs) != len(without.execs)+3 {
+			t.Errorf("%s: extra commands %q", policy, extra)
+		}
 	}
 }

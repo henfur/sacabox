@@ -1,0 +1,21 @@
+{{define "overview"}}{{template "head" .}}
+<h1>Compartments</h1>
+{{if .Rows}}
+<table>
+<caption>Every compartment, active and orphaned</caption>
+<thead><tr><th scope="col">Machine</th><th scope="col">State</th><th scope="col">Access</th><th scope="col">Used / quota</th><th scope="col">Objects</th><th scope="col">Running</th></tr></thead>
+<tbody>
+{{range .Rows}}<tr>
+<th scope="row"><a href="{{.URL}}">{{.Name}}</a></th>
+<td>{{.State}}</td>
+<td>{{.Access}}</td>
+<td>{{.Usage}}{{if .OverQuota}} <strong class="warn">over quota</strong>{{end}}</td>
+<td>{{.Objects}}</td>
+<td>{{.Running}}</td>
+</tr>
+{{end}}</tbody>
+</table>
+{{else}}
+<p>No compartments. Enable <code>files.enable</code> on a machine.</p>
+{{end}}
+{{template "foot" .}}{{end}}

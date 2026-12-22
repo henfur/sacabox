@@ -129,6 +129,9 @@ nix-instantiate --eval --strict -E 'let pkgs = import <nixpkgs> {};
   in builtins.attrNames m.config.services.sacabox.machines'
 ```
 
+Plain `go test ./...` skips the file store's Garage integration tests (they need `GARAGE`); `./ci/check.sh files`
+runs them against the pinned `garage_2`.
+
 `./ci/check.sh` runs the same checks as CI (syntax, statix/deadnix lint, example eval, gofmt/vet/test
 and the package build, shellcheck of the CI script, gitleaks); run it before finishing. Also evaluate the manifest in a real host configuration when you change `default.nix`,
 `machine.nix` or `options.nix`. Do not run `nixos-rebuild` or `sacabox` against the user's

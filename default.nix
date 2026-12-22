@@ -32,13 +32,25 @@ let
     };
     machines = lib.mapAttrs (_: m: m.spec) cfg.machines;
     templates = templateSpecs;
+    files = files.manifest;
   };
+  # restartTriggers of the file store daemons point at it
+  manifestFile = pkgs.writeText "sacabox-machines.json" (builtins.toJSON manifest);
 
   templateSpecs = lib.mapAttrs evalTemplate cfg.templates;
 
   cli = import ./cli.nix { inherit lib pkgs; incus = config.virtualisation.incus.package; };
 
-  underRoot = root: p: p == root || lib.hasPrefix (root + "/") p;
+  # every share host path a machine or template can mount, for the file store's dataDir check
+  shareHosts = lib.flatten (lib.mapAttrsToList (n: m: lib.mapAttrsToList (sn: sh: { where = "machines.${n}.shares.${sn}"; inherit (sh) host; }) m.shares) cfg.machines)
+    ++ lib.flatten (lib.mapAttrsToList (n: t: map (sh: { where = "templates.${n}.shares.${sh.name}"; inherit (sh) host; }) t.shares) templateSpecs);
+  files = import ./files.nix { inherit config lib pkgs cli manifestFile shareHosts; };
+
+  # cleaned like CheckShare does at runtime (filepath.Clean), so `/srv//x/..` can't slip past
+  paths = import ./lib/path.nix { inherit lib; };
+  # a share is inside a root only if the root is written canonically: anything else admits
+  # nothing (the assertion below refuses it outright)
+  underRoot = r: p: paths.validRoot r && paths.under r p;
 
   nft = config.networking.nftables;
   # Tables that survive pruning: declared ones plus the user's keep-list. Incus's are matched by name.
@@ -64,12 +76,21 @@ in
 {
   imports = [ ./options.nix ./templates.nix ];
 
-  config = mkIf cfg.enable {
-    assertions =
+  config = mkIf cfg.enable (lib.mkMerge [ files.config {
+    assertions = files.assertions ++
       [{
         assertion = lib.all (n: builtins.match "[a-z][a-z0-9-]*" n != null) (lib.attrNames cfg.machines);
         message = "services.sacabox.machines: names must match [a-z][a-z0-9-]*";
       }]
+      ++ map
+        (r: {
+          assertion = paths.validRoot r;
+          message = "services.sacabox.allowedShareRoots: ${builtins.toJSON r} must be a canonical absolute directory other than /: "
+            + (if lib.hasPrefix "/" r && paths.clean r != "/"
+               then "write ${paths.clean r}, not ${r}."
+               else "e.g. /srv/shared (no trailing /, //, . or ..; / would allow sharing the whole host).");
+        })
+        cfg.allowedShareRoots
       ++ lib.flatten (lib.mapAttrsToList
         (mname: m: lib.mapAttrsToList
           (sname: s: {
@@ -129,7 +150,10 @@ in
     warnings = lib.concatLists (lib.mapAttrsToList
       (mname: m: lib.optional (lib.elem m.network.policy [ "internet" "allowlist" ] && m.network.nameservers == [ ])
         "services.sacabox.machines.${mname}: network.policy = \"${m.network.policy}\" gets no DNS from the host and has no network.nameservers, so it can't resolve names.")
-      cfg.machines);
+      cfg.machines)
+      # the CLI and the file store daemons are built with this Go, not the one CI checks (F-233)
+      ++ lib.optional (lib.versionOlder pkgs.go.version "1.26.12")
+        "sacabox is built with Go ${pkgs.go.version}, older than the Go 1.26.12 its CI checks with govulncheck; update nixpkgs to get the standard library fixes.";
 
     virtualisation.incus = {
       enable = true;
@@ -177,7 +201,7 @@ in
       };
     };
 
-    environment.etc."sacabox/machines.json".text = builtins.toJSON manifest;
+    environment.etc."sacabox/machines.json".source = manifestFile;
     environment.systemPackages = [ cli ] ++ lib.optionals cfg.terminal.enable (
       [ cfg.terminal.package ]
       ++ lib.mapAttrsToList
@@ -247,5 +271,5 @@ in
     };
 
     boot.kernelModules = [ "vhost_vsock" "vsock" ];
-  };
+  } ]);
 }
